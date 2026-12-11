@@ -36,7 +36,18 @@ use easyrag_server::{build_router, AppError, DEFAULT_JWT_SECRET};
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let dotenv_result = dotenvy::dotenv();
+    // Log through a dedicated writer thread, never synchronously on a runtime
+    // worker: a synchronous stdout write blocks inside the kernel when stdout
+    // is a terminal whose reader stalled (full pty buffer), and the writer
+    // holds the global stdout lock while blocked — freezing every other
+    // logging thread and with them the whole runtime (accept stops, the
+    // listen queue fills, connections leak). The non-blocking appender drops
+    // lines when its channel is full instead of blocking callers; losing logs
+    // under backpressure is acceptable, losing the server is not. The guard
+    // must live until shutdown so buffered lines are flushed on exit.
+    let (log_writer, _log_guard) = tracing_appender::non_blocking(std::io::stdout());
     tracing_subscriber::fmt()
+        .with_writer(log_writer)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
