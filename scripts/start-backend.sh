@@ -61,7 +61,7 @@ echo $! >"$PID_FILE"
 echo "启动中，日志: $LOG_FILE"
 
 for _ in $(seq 1 30); do
-    if curl -sf "http://localhost:$PORT/health" >/dev/null 2>&1; then
+    if curl -sf "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
         echo "后端已就绪: http://localhost:$PORT"
         exit 0
     fi
