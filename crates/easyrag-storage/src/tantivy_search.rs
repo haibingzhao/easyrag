@@ -19,6 +19,7 @@ use easyrag_core::JsonMap;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tantivy::collector::TopDocs;
 use tantivy::query::{BooleanQuery, Occur, Query, RangeQuery, TermQuery};
 use tantivy::schema::{
@@ -141,7 +142,7 @@ pub struct TantivyKeywordSearch {
     #[allow(dead_code)]
     index: Index,
     reader: IndexReader,
-    writer: Mutex<Option<IndexWriter>>,
+    writer: Arc<Mutex<Option<IndexWriter>>>,
 }
 
 impl TantivyKeywordSearch {
@@ -238,7 +239,7 @@ impl TantivyKeywordSearch {
             create_time_field,
             index,
             reader,
-            writer: Mutex::new(Some(writer)),
+            writer: Arc::new(Mutex::new(Some(writer))),
         })
     }
 
@@ -418,132 +419,171 @@ impl KeywordSearchable for TantivyKeywordSearch {
         if docs.is_empty() {
             return Ok(());
         }
-        let mut writer_guard = self.writer.lock();
-        let writer = writer_guard.as_mut().ok_or_else(|| {
-            easyrag_core::CoreError::Internal("tantivy writer already closed".to_string())
-        })?;
-        for (id, data) in &docs {
-            let Some(content) = data.get("content").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let file_path = data
-                .get("file_path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let create_time = data
-                .get("create_time")
-                .and_then(|v| v.as_i64())
-                .unwrap_or_else(Self::now_seconds);
+        // tantivy is synchronous: acquiring the writer lock and committing /
+        // merging on a runtime worker can block every other worker behind the
+        // same parking_lot mutex. Run the whole locked section on the blocking
+        // pool; the guard is acquired and dropped inside that thread.
+        let writer = Arc::clone(&self.writer);
+        let reader = self.reader.clone();
+        let workspace = self.workspace.clone();
+        let biz_id = biz_id.to_string();
+        let id_field = self.id_field;
+        let biz_field = self.biz_field;
+        let content_field = self.content_field;
+        let file_path_field = self.file_path_field;
+        let create_time_field = self.create_time_field;
+        tokio::task::spawn_blocking(move || {
+            let mut writer_guard = writer.lock();
+            let writer = writer_guard.as_mut().ok_or_else(|| {
+                easyrag_core::CoreError::Internal("tantivy writer already closed".to_string())
+            })?;
+            for (id, data) in &docs {
+                let Some(content) = data.get("content").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let file_path = data
+                    .get("file_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let create_time = data
+                    .get("create_time")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or_else(Self::now_seconds);
 
-            // update = delete + add (idempotent), mirrors Lucene updateDocument.
-            // Scope the delete to this biz line so a same-id document owned by
-            // another biz line in the shared index is not destroyed.
+                // update = delete + add (idempotent), mirrors Lucene updateDocument.
+                // Scope the delete to this biz line so a same-id document owned by
+                // another biz line in the shared index is not destroyed.
+                writer
+                    .delete_query(Box::new(BooleanQuery::new(vec![
+                        (
+                            Occur::Must,
+                            Box::new(TermQuery::new(
+                                Term::from_field_text(id_field, id),
+                                IndexRecordOption::Basic,
+                            )) as Box<dyn Query>,
+                        ),
+                        (
+                            Occur::Must,
+                            Box::new(TermQuery::new(
+                                Term::from_field_text(biz_field, &biz_id),
+                                IndexRecordOption::Basic,
+                            )),
+                        ),
+                    ])))
+                    .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy delete: {e}")))?;
+                writer
+                    .add_document(doc!(
+                        id_field => id.as_str(),
+                        biz_field => biz_id.as_str(),
+                        content_field => content,
+                        file_path_field => file_path,
+                        create_time_field => create_time,
+                    ))
+                    .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy add: {e}")))?;
+            }
             writer
-                .delete_query(Box::new(BooleanQuery::new(vec![
-                    (
-                        Occur::Must,
-                        Box::new(TermQuery::new(
-                            Term::from_field_text(self.id_field, id),
-                            IndexRecordOption::Basic,
-                        )) as Box<dyn Query>,
-                    ),
-                    (
-                        Occur::Must,
-                        Box::new(TermQuery::new(
-                            Term::from_field_text(self.biz_field, biz_id),
-                            IndexRecordOption::Basic,
-                        )),
-                    ),
-                ])))
-                .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy delete: {e}")))?;
-            writer
-                .add_document(doc!(
-                    self.id_field => id.as_str(),
-                    self.biz_field => biz_id,
-                    self.content_field => content,
-                    self.file_path_field => file_path,
-                    self.create_time_field => create_time,
-                ))
-                .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy add: {e}")))?;
-        }
-        writer
-            .commit()
-            .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy commit: {e}")))?;
-        drop(writer_guard);
-        self.reader
-            .reload()
-            .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy reload: {e}")))?;
-        tracing::debug!(
-            "Tantivy indexed {} documents for workspace={}, biz_id={}",
-            docs.len(),
-            self.workspace,
-            biz_id
-        );
-        Ok(())
+                .commit()
+                .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy commit: {e}")))?;
+            drop(writer_guard);
+            reader
+                .reload()
+                .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy reload: {e}")))?;
+            tracing::debug!(
+                "Tantivy indexed {} documents for workspace={}, biz_id={}",
+                docs.len(),
+                workspace,
+                biz_id
+            );
+            Ok(())
+        })
+        .await
+        .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy index task: {e}")))?
     }
 
     async fn remove_documents(&self, ids: &[String], biz_id: &str) -> easyrag_core::Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
-        let mut writer_guard = self.writer.lock();
-        let writer = writer_guard.as_mut().ok_or_else(|| {
-            easyrag_core::CoreError::Internal("tantivy writer already closed".to_string())
-        })?;
-        for id in ids {
-            // BooleanQuery(id AND biz_id): shared index must not delete a
-            // same-id document owned by another biz line.
+        // Same rationale as index_documents: locked tantivy work runs on the
+        // blocking pool, never on a runtime worker.
+        let writer = Arc::clone(&self.writer);
+        let reader = self.reader.clone();
+        let workspace = self.workspace.clone();
+        let ids = ids.to_vec();
+        let biz_id = biz_id.to_string();
+        let id_field = self.id_field;
+        let biz_field = self.biz_field;
+        tokio::task::spawn_blocking(move || {
+            let mut writer_guard = writer.lock();
+            let writer = writer_guard.as_mut().ok_or_else(|| {
+                easyrag_core::CoreError::Internal("tantivy writer already closed".to_string())
+            })?;
+            for id in &ids {
+                // BooleanQuery(id AND biz_id): shared index must not delete a
+                // same-id document owned by another biz line.
+                writer
+                    .delete_query(Box::new(BooleanQuery::new(vec![
+                        (
+                            Occur::Must,
+                            Box::new(TermQuery::new(
+                                Term::from_field_text(id_field, id),
+                                IndexRecordOption::Basic,
+                            )) as Box<dyn Query>,
+                        ),
+                        (
+                            Occur::Must,
+                            Box::new(TermQuery::new(
+                                Term::from_field_text(biz_field, &biz_id),
+                                IndexRecordOption::Basic,
+                            )),
+                        ),
+                    ])))
+                    .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy delete: {e}")))?;
+            }
             writer
-                .delete_query(Box::new(BooleanQuery::new(vec![
-                    (
-                        Occur::Must,
-                        Box::new(TermQuery::new(
-                            Term::from_field_text(self.id_field, id),
-                            IndexRecordOption::Basic,
-                        )) as Box<dyn Query>,
-                    ),
-                    (
-                        Occur::Must,
-                        Box::new(TermQuery::new(
-                            Term::from_field_text(self.biz_field, biz_id),
-                            IndexRecordOption::Basic,
-                        )),
-                    ),
-                ])))
-                .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy delete: {e}")))?;
-        }
-        writer
-            .commit()
-            .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy commit: {e}")))?;
-        drop(writer_guard);
-        self.reader
-            .reload()
-            .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy reload: {e}")))?;
-        tracing::debug!(
-            "Tantivy removed {} documents for workspace={}, biz_id={}",
-            ids.len(),
-            self.workspace,
-            biz_id
-        );
-        Ok(())
+                .commit()
+                .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy commit: {e}")))?;
+            drop(writer_guard);
+            reader
+                .reload()
+                .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy reload: {e}")))?;
+            tracing::debug!(
+                "Tantivy removed {} documents for workspace={}, biz_id={}",
+                ids.len(),
+                workspace,
+                biz_id
+            );
+            Ok(())
+        })
+        .await
+        .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy remove task: {e}")))?
     }
 
     async fn commit_index(&self) -> easyrag_core::Result<()> {
-        let mut writer_guard = self.writer.lock();
-        if let Some(writer) = writer_guard.as_mut() {
-            writer.commit().map_err(|e| {
-                easyrag_core::CoreError::Internal(format!("tantivy commit: {e}"))
-            })?;
-        }
-        drop(writer_guard);
-        self.reader
-            .reload()
-            .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy reload: {e}")))?;
-        tracing::debug!(
-            "Tantivy index committed for workspace={}",
-            self.workspace
-        );
-        Ok(())
+        // Same rationale as index_documents: locked tantivy work runs on the
+        // blocking pool, never on a runtime worker.
+        let writer = Arc::clone(&self.writer);
+        let reader = self.reader.clone();
+        let workspace = self.workspace.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut writer_guard = writer.lock();
+            if let Some(writer) = writer_guard.as_mut() {
+                writer.commit().map_err(|e| {
+                    easyrag_core::CoreError::Internal(format!("tantivy commit: {e}"))
+                })?;
+            }
+            drop(writer_guard);
+            reader
+                .reload()
+                .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy reload: {e}")))?;
+            tracing::debug!(
+                "Tantivy index committed for workspace={}",
+                workspace
+            );
+            Ok(())
+        })
+        .await
+        .map_err(|e| easyrag_core::CoreError::Internal(format!("tantivy commit task: {e}")))?
     }
 
     fn close(&self) -> easyrag_core::Result<()> {
